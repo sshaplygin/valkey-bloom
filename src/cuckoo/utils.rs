@@ -562,7 +562,8 @@ impl Hasher for FixedHasher {
         self.write(&(value as u64).to_le_bytes());
     }
 }
-type ExternalFilter = ExternalCuckooFilter<FixedHasher, ChaCha8Rng>;
+// The filter stores no RNG; `CuckooFilter` keeps the ChaCha8 word position.
+type ExternalFilter = ExternalCuckooFilter<FixedHasher, ()>;
 const RNG_SEED: u64 = 42;
 
 /// A filter stores fingerprints and RNG state, never the original item bytes.
@@ -570,6 +571,11 @@ pub struct CuckooFilter {
     filter: ExternalFilter,
     capacity: i64,
     bucket_size: usize,
+    /// Word position of the eviction RNG, a ChaCha8 stream seeded with
+    /// `RNG_SEED`, as the low and high halves stored in snapshots. The RNG
+    /// itself (312 bytes) is created only for insertions that evict. Two `u64`
+    /// keep 8-byte alignment; a `u128` field would pad the struct by 8 bytes.
+    rng_word_pos: [u64; 2],
 }
 
 /// Validated metadata; only the header validator can construct this value.
@@ -587,31 +593,40 @@ impl ValidatedCuckooFilterHeader {
 
 impl CuckooFilter {
     pub fn new(capacity: i64, bucket_size: usize, max_kicks: u32) -> Self {
-        let filter = ExternalFilter::with_config_and_rng(
-            capacity as usize,
-            bucket_size,
-            max_kicks,
-            ChaCha8Rng::seed_from_u64(RNG_SEED),
-        )
-        .expect("validated filter configuration");
+        let filter =
+            ExternalFilter::with_config_and_rng(capacity as usize, bucket_size, max_kicks, ())
+                .expect("validated filter configuration");
         let result = Self {
             filter,
             capacity,
             bucket_size,
+            rng_word_pos: [0, 0],
         };
         result.cuckoo_filter_incr_metrics_on_new_create();
         result
     }
 
     pub fn snapshot_header(&self) -> [u64; 5] {
-        let position = self.filter.rng().get_word_pos();
+        let [low, high] = self.rng_word_pos;
         [
             self.capacity as u64,
             self.filter.len() as u64,
-            position as u64,
-            (position >> 64) as u64,
+            low,
+            high,
             self.as_bytes().len() as u64,
         ]
+    }
+
+    fn rng_word_pos(&self) -> u128 {
+        let [low, high] = self.rng_word_pos;
+        u128::from(low) | (u128::from(high) << 64)
+    }
+
+    /// The eviction RNG at the stored word position.
+    fn eviction_rng(&self) -> ChaCha8Rng {
+        let mut rng = ChaCha8Rng::seed_from_u64(RNG_SEED);
+        rng.set_word_pos(self.rng_word_pos());
+        rng
     }
 
     pub fn validate_snapshot_header(
@@ -652,20 +667,19 @@ impl CuckooFilter {
         }
         let [capacity, length, low, high, _] = header.fields;
         let bucket_size = header.bucket_size;
-        let mut rng = ChaCha8Rng::seed_from_u64(RNG_SEED);
-        rng.set_word_pos(u128::from(low) | (u128::from(high) << 64));
         let filter = ExternalFilter::from_bytes_with_rng(
             values,
             length as usize,
             bucket_size,
             max_kicks,
-            rng,
+            (),
         )
         .map_err(|_| CuckooError::DecodeFilterFailed)?;
         let result = Self {
             filter,
             capacity: capacity as i64,
             bucket_size,
+            rng_word_pos: [low, high],
         };
         result.cuckoo_filter_incr_metrics_on_new_create();
         Ok(result)
@@ -684,10 +698,21 @@ impl CuckooFilter {
         // only evidence about that attempt, so it must not suppress later ones.
         let inserted = if self.filter.len() == self.as_bytes().len() {
             false
+        } else if self.filter.try_add_no_evict_hashed(hash) {
+            true
         } else if !allow_eviction {
-            self.filter.try_add_no_evict_hashed(hash)
+            false
         } else {
-            self.filter.try_add_hashed(hash).is_ok()
+            // Only evictions draw from the RNG. Keep the position it reached
+            // on success; on failure the buckets are restored and dropping the
+            // RNG leaves the stored position unchanged.
+            let mut rng = self.eviction_rng();
+            let inserted = self.filter.try_add_hashed_with_rng(hash, &mut rng).is_ok();
+            if inserted {
+                let position = rng.get_word_pos();
+                self.rng_word_pos = [position as u64, (position >> 64) as u64];
+            }
+            inserted
         };
         if !inserted {
             return Err(CuckooError::FilterFull);
@@ -719,6 +744,7 @@ impl CuckooFilter {
             filter: from.filter.clone(),
             capacity: from.capacity,
             bucket_size: from.bucket_size,
+            rng_word_pos: from.rng_word_pos,
         };
         result.cuckoo_filter_incr_metrics_on_new_create();
         result
@@ -868,10 +894,7 @@ mod tests {
             assert_eq!(original.encode_object(), restored.encode_object());
             assert_eq!(original.encode_object(), copied.encode_object());
         }
-        assert!(original
-            .filters
-            .iter()
-            .any(|f| f.filter.rng().get_word_pos() > 0));
+        assert!(original.filters.iter().any(|f| f.rng_word_pos() > 0));
     }
 
     #[test]
@@ -1037,18 +1060,14 @@ mod tests {
     fn capacity_ceiling_preserves_failed_insertion_state() {
         // Model the requested capacity independently of backing storage so the
         // ceiling check does not require a multi-GiB allocation in unit tests.
-        let backing = ExternalFilter::from_bytes_with_rng(
-            vec![7; 4].into_boxed_slice(),
-            4,
-            4,
-            20,
-            ChaCha8Rng::seed_from_u64(RNG_SEED),
-        )
-        .unwrap();
+        let backing =
+            ExternalFilter::from_bytes_with_rng(vec![7; 4].into_boxed_slice(), 4, 4, 20, ())
+                .unwrap();
         let filter = CuckooFilter {
             filter: backing,
             capacity: (1_i64 << 31) + 1,
             bucket_size: 4,
+            rng_word_pos: [0, 0],
         };
         filter.cuckoo_filter_incr_metrics_on_new_create();
         let mut object = CuckooObject::from_existing(2, 4, 20, vec![Box::new(filter)], 0);
@@ -1542,11 +1561,26 @@ mod tests {
 
     #[test]
     fn deterministic_snapshot_fixture() {
+        // The crate's stored-RNG path is the reference for the published
+        // fixture. `CuckooFilter` keeps only the word position and creates the
+        // RNG for evictions; it must reach the same buckets and position.
+        type StoredRngFilter = ExternalCuckooFilter<FixedHasher, ChaCha8Rng>;
         let mut filter =
-            ExternalFilter::with_config_and_rng(64, 4, 32, ChaCha8Rng::seed_from_u64(42)).unwrap();
+            StoredRngFilter::with_config_and_rng(64, 4, 32, ChaCha8Rng::seed_from_u64(42)).unwrap();
+        let mut wrapper = CuckooFilter::new(64, 4, 32);
         let mut accepted = Vec::new();
         for item in 0..100_u64 {
-            if filter.try_add(item.to_le_bytes().as_slice()).is_ok() {
+            let key = item.to_le_bytes();
+            let added = filter.try_add(key.as_slice()).is_ok();
+            let hash = ExternalFilter::hash_item(key.as_slice());
+            assert_eq!(wrapper.add_hashed(&hash, true).is_ok(), added, "{item}");
+            assert_eq!(wrapper.as_bytes(), filter.as_bytes(), "{item}");
+            assert_eq!(
+                wrapper.rng_word_pos(),
+                filter.rng().get_word_pos(),
+                "{item}"
+            );
+            if added {
                 accepted.push(item);
             }
         }
@@ -1554,13 +1588,16 @@ mod tests {
         assert_eq!(filter.len(), EXPECTED_BUCKETS.len());
         assert_eq!(filter.as_bytes(), EXPECTED_BUCKETS);
         assert_eq!(filter.rng().get_word_pos(), EXPECTED_RNG_WORD_POS);
+        assert_eq!(wrapper.num_items() as usize, EXPECTED_BUCKETS.len());
+        assert_eq!(wrapper.as_bytes(), EXPECTED_BUCKETS);
+        assert_eq!(wrapper.rng_word_pos(), EXPECTED_RNG_WORD_POS);
         for item in &accepted {
             assert!(filter.contains(item.to_le_bytes().as_slice()));
         }
 
         let mut rng = ChaCha8Rng::seed_from_u64(42);
         rng.set_word_pos(EXPECTED_RNG_WORD_POS);
-        let mut restored = ExternalFilter::from_bytes_with_rng(
+        let mut restored = StoredRngFilter::from_bytes_with_rng(
             Box::new(EXPECTED_BUCKETS),
             EXPECTED_BUCKETS.len(),
             4,
@@ -1568,20 +1605,27 @@ mod tests {
             rng,
         )
         .unwrap();
+        let header = CuckooFilter::validate_snapshot_header(wrapper.snapshot_header(), 4).unwrap();
+        let mut restored_wrapper =
+            CuckooFilter::from_snapshot(header, Box::new(EXPECTED_BUCKETS), 32).unwrap();
         for item in accepted.iter().step_by(3) {
             assert!(filter.delete(item.to_le_bytes().as_slice()));
             assert!(restored.delete(item.to_le_bytes().as_slice()));
+            let hash = ExternalFilter::hash_item(item.to_le_bytes().as_slice());
+            assert!(restored_wrapper.delete_hashed(&hash));
         }
         let position = filter.rng().get_word_pos();
         for item in 100..150_u64 {
             let h = ExternalFilter::hash_item(item.to_le_bytes().as_slice());
-            assert_eq!(
-                filter.try_add_hashed(&h).is_ok(),
-                restored.try_add_hashed(&h).is_ok()
-            );
+            let added = filter.try_add_hashed(&h).is_ok();
+            assert_eq!(added, restored.try_add_hashed(&h).is_ok());
+            assert_eq!(added, restored_wrapper.add_hashed(&h, true).is_ok());
             assert_eq!(filter.as_bytes(), restored.as_bytes());
+            assert_eq!(filter.as_bytes(), restored_wrapper.as_bytes());
             assert_eq!(filter.len(), restored.len());
+            assert_eq!(filter.len(), restored_wrapper.num_items() as usize);
             assert_eq!(filter.rng().get_word_pos(), restored.rng().get_word_pos());
+            assert_eq!(filter.rng().get_word_pos(), restored_wrapper.rng_word_pos());
         }
         assert!(filter.rng().get_word_pos() > position);
     }
