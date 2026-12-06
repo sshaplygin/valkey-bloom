@@ -53,7 +53,8 @@ min-valkey-compatibility-version-8-0 = []
 valkey_8_0 = []  # Valkey-bloom is intended to be loaded on server versions >= Valkey 8.1 and by default it is built this way (unless this flag is provided). It is however compatible with Valkey version 8.0 if the user explicitly provides this feature flag in their cargo build command.
 use-redismodule-api = [] # We don't support this feature flag which is why it is empty. 
 
-# Local valkey-cuckoo with try_add_hashed_with_rng (branch perf/external-rng-state,
-# still version 0.2.1). Not for merging: remove once a release contains the API.
+# valkey-cuckoo with the API this variant needs, from branch perf/external-rng-state of
+# https://github.com/sshaplygin/rust-cuckoofilter (still version 0.2.1).
+# For review builds only, not for merging: remove once a release contains the API.
 [patch.crates-io]
-valkey-cuckoo = { path = "../crate" }
+valkey-cuckoo = { git = "https://github.com/sshaplygin/rust-cuckoofilter", rev = "e5995ad5e22344c0fc4dd7fde7534da45b0000ec" }
