@@ -1,8 +1,8 @@
 use crate::configs;
+use crate::cuckoo::rng::ChaCha8BlockRng;
 use cuckoofilter::CuckooFilter as ExternalCuckooFilter;
 use cuckoofilter::ItemHash;
 use rand::SeedableRng;
-use rand_chacha::ChaCha8Rng;
 use std::hash::Hasher;
 use std::sync::atomic::Ordering;
 
@@ -573,8 +573,8 @@ pub struct CuckooFilter {
     bucket_size: usize,
     /// Word position of the eviction RNG, a ChaCha8 stream seeded with
     /// `RNG_SEED`, as the low and high halves stored in snapshots. The RNG
-    /// itself (312 bytes) is created only for insertions that evict. Two `u64`
-    /// keep 8-byte alignment; a `u128` field would pad the struct by 8 bytes.
+    /// itself is created only for insertions that evict. Two `u64` keep 8-byte
+    /// alignment; a `u128` field would pad the struct by 8 bytes.
     rng_word_pos: [u64; 2],
 }
 
@@ -622,9 +622,11 @@ impl CuckooFilter {
         u128::from(low) | (u128::from(high) << 64)
     }
 
-    /// The eviction RNG at the stored word position.
-    fn eviction_rng(&self) -> ChaCha8Rng {
-        let mut rng = ChaCha8Rng::seed_from_u64(RNG_SEED);
+    /// The eviction RNG at the stored word position. It yields the same
+    /// stream as `rand_chacha::ChaCha8Rng`, but seeking computes one ChaCha8
+    /// block instead of four.
+    fn eviction_rng(&self) -> ChaCha8BlockRng {
+        let mut rng = ChaCha8BlockRng::seed_from_u64(RNG_SEED);
         rng.set_word_pos(self.rng_word_pos());
         rng
     }
@@ -787,6 +789,7 @@ impl Drop for CuckooFilter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rand_chacha::ChaCha8Rng;
 
     const DEFAULT_BUCKET_SIZE: usize = crate::configs::CUCKOO_BUCKET_SIZE_DEFAULT as usize;
     const DEFAULT_MAX_KICKS: u32 = crate::configs::CUCKOO_MAX_KICKS_DEFAULT as u32;

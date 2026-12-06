@@ -22,6 +22,8 @@ bloomfilter = { version = "3.0.1", features = ["serde"] }
 # pins are what keeps them fixed. Before changing any of them, run the Cuckoo
 # golden tests in src/cuckoo/utils.rs (deterministic_snapshot_fixture,
 # item_hash_fixture, eviction_rng_fixture); do not update their expected values.
+# Evictions use the one-block ChaCha8 in src/cuckoo/rng.rs; its tests check it
+# against rand_chacha's ChaCha8Rng, which remains the reference stream.
 cuckoofilter = { package = "valkey-cuckoo", version = "=0.2.1" }
 byteorder = "=1.5.1"
 rand = "=0.8.8"
