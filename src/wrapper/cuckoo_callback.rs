@@ -133,27 +133,15 @@ pub unsafe extern "C" fn cuckoo_defrag(
 
     let num_filters = cuckoo_object.num_filters() as u64;
 
+    // Subfilters are stored inline in the object's vector, so each step moves
+    // one subfilter's bucket buffer; the vector itself moves after the last
+    // one. Per complete pass hits plus misses grow by the number of subfilters
+    // plus two (vector and object), and bucket attempts by the number of
+    // subfilters.
     // While we are within a timeframe decided from should_stop_defrag and not over the number of filters defrag the next filter
     while !defrag.should_stop_defrag() && cursor < num_filters {
-        // Resolve the API before taking ownership out of the slot. Between read
-        // and write there is only a non-unwinding C call and pointer handling.
-        let defrag_alloc = raw::RedisModule_DefragAlloc.unwrap();
-        let slot = &mut cuckoo_object.filters_mut()[cursor as usize];
-        let original = Box::into_raw(std::ptr::read(slot));
-        let moved = defrag_alloc(defrag_ctx, original.cast());
-        let relocated = if moved.is_null() {
-            original
-        } else {
-            moved.cast()
-        };
-        std::ptr::write(slot, Box::from_raw(relocated));
-        if moved.is_null() {
-            metrics::CUCKOO_DEFRAG_MISSES.fetch_add(1, Ordering::Relaxed);
-        } else {
-            metrics::CUCKOO_DEFRAG_HITS.fetch_add(1, Ordering::Relaxed);
-        }
-
-        slot.realloc_buckets(|buckets| {
+        let filter = &mut cuckoo_object.filters_mut()[cursor as usize];
+        filter.realloc_buckets(|buckets| {
             metrics::CUCKOO_DEFRAG_BUCKET_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
             let len = buckets.len();
             let ptr = Box::into_raw(buckets).cast::<u8>();
@@ -179,9 +167,11 @@ pub unsafe extern "C" fn cuckoo_defrag(
         return 1;
     }
 
-    // Defragment the Vec of CuckooFilter/s itself. CuckooObject keeps the
-    // capacity of this Vec equal to its length, so into_boxed_slice() does not
-    // reallocate, and the reported size and memory metrics stay the same.
+    // Defragment the Vec of CuckooFilter/s itself, which holds the subfilter
+    // structs inline. Moving it copies their bytes; the bucket buffers they own
+    // stay where they are. CuckooObject keeps the capacity of this Vec equal to
+    // its length, so into_boxed_slice() does not reallocate, and the reported
+    // size and memory metrics stay the same.
     let filters_vec = mem::take(cuckoo_object.filters_mut());
     let filters_len = filters_vec.len();
     debug_assert_eq!(filters_vec.capacity(), filters_len);
@@ -192,7 +182,7 @@ pub unsafe extern "C" fn cuckoo_defrag(
         metrics::CUCKOO_DEFRAG_HITS.fetch_add(1, Ordering::Relaxed);
         *cuckoo_object.filters_mut() = unsafe {
             Vec::from_raw_parts(
-                defragged_filters_ptr as *mut Box<crate::cuckoo::utils::CuckooFilter>,
+                defragged_filters_ptr as *mut crate::cuckoo::utils::CuckooFilter,
                 filters_len,
                 filters_len,
             )
@@ -201,7 +191,7 @@ pub unsafe extern "C" fn cuckoo_defrag(
         metrics::CUCKOO_DEFRAG_MISSES.fetch_add(1, Ordering::Relaxed);
         *cuckoo_object.filters_mut() = unsafe {
             Vec::from_raw_parts(
-                filters_ptr as *mut Box<crate::cuckoo::utils::CuckooFilter>,
+                filters_ptr as *mut crate::cuckoo::utils::CuckooFilter,
                 filters_len,
                 filters_len,
             )

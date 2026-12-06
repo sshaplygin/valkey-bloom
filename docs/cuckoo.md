@@ -153,7 +153,11 @@ largest Cuckoo object, as `CF.INFO key Size` shows it.
 ## Defragmentation and CI
 
 `INFO MODULES` exposes `bf_cuckoo_defrag_hits`, `bf_cuckoo_defrag_misses` and
-`bf_cuckoo_defrag_bucket_attempts`; the last counts bucket-buffer visits.
+`bf_cuckoo_defrag_bucket_attempts`. A complete defrag pass over a key tries to
+move the bucket buffer of each subfilter, then the vector that holds the
+subfilters, then the object. Each try adds one to hits (moved) or misses (not
+moved), so one pass adds the number of subfilters plus two. Bucket attempts
+count only the bucket buffers: one per subfilter per pass.
 
 [CI](../.github/workflows/ci.yml) runs Rust tests with ASAN and leak detection for
 default and `valkey_8_0`, including the defrag relocation test. A separate matrix

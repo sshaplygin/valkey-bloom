@@ -1,6 +1,6 @@
 use crate::configs;
 use crate::cuckoo::rng::ChaCha8BlockRng;
-use cuckoofilter::CuckooFilter as ExternalCuckooFilter;
+use cuckoofilter::CompactCuckooFilter;
 use cuckoofilter::ItemHash;
 use rand::SeedableRng;
 use std::hash::Hasher;
@@ -117,12 +117,15 @@ pub fn validate_max_kicks(max_kicks: u32) -> Result<(), CuckooError> {
 }
 
 /// Top-level CuckooObject structure that can contain multiple filters for scaling
-#[allow(clippy::vec_box)]
 pub struct CuckooObject {
     expansion: u32,
+    /// Bucket size and eviction limit of every subfilter. Subfilters do not
+    /// store them; every operation passes them from here.
     bucket_size: usize,
     max_kicks: u32,
-    filters: Vec<Box<CuckooFilter>>,
+    /// Subfilters stored inline, oldest first. The capacity always equals the
+    /// length; see `compute_size`.
+    filters: Vec<CuckooFilter>,
     num_deleted: u64,
 }
 
@@ -145,8 +148,7 @@ impl CuckooObject {
             return Err(CuckooError::ExceedsMaxSize);
         }
 
-        let filter = Box::new(CuckooFilter::new(capacity, bucket_size, max_kicks));
-        let filters = vec![filter];
+        let filters = vec![CuckooFilter::new(capacity, bucket_size)];
 
         let cuckoo = CuckooObject {
             expansion,
@@ -165,10 +167,10 @@ impl CuckooObject {
         expansion: u32,
         bucket_size: usize,
         max_kicks: u32,
-        mut filters: Vec<Box<CuckooFilter>>,
+        mut filters: Vec<CuckooFilter>,
         num_deleted: u64,
     ) -> CuckooObject {
-        // Keep the pointer vector exact-length. See `compute_size`.
+        // Keep the subfilter vector exact-length. See `compute_size`.
         filters.shrink_to_fit();
         let cuckoo = CuckooObject {
             expansion,
@@ -184,10 +186,9 @@ impl CuckooObject {
 
     /// Create a copy of an existing CuckooObject
     pub fn create_copy_from(from: &CuckooObject) -> CuckooObject {
-        let mut filters: Vec<Box<CuckooFilter>> = Vec::with_capacity(from.filters.len());
+        let mut filters: Vec<CuckooFilter> = Vec::with_capacity(from.filters.len());
         for filter in &from.filters {
-            let new_filter = Box::new(CuckooFilter::create_copy_from(filter));
-            filters.push(new_filter);
+            filters.push(CuckooFilter::create_copy_from(filter));
         }
 
         let new_copy = CuckooObject {
@@ -214,7 +215,12 @@ impl CuckooObject {
         validate_size_limit: bool,
     ) -> Result<i64, CuckooError> {
         let hash = ExternalFilter::hash_item(item);
-        if self.filters.iter().any(|f| f.filter.contains_hashed(&hash)) {
+        let bucket_size = self.bucket_size;
+        if self
+            .filters
+            .iter()
+            .any(|f| f.contains_hashed(&hash, bucket_size))
+        {
             return Ok(0);
         }
         self.add_hashed(&hash, validate_size_limit)
@@ -228,22 +234,25 @@ impl CuckooObject {
         // Reuse any directly available slot before spending RNG and
         // MAXITERATIONS evictions in the newest filter. Keep newest-first order
         // within this direct pass, independently of the local growth limit.
+        let (bucket_size, max_kicks) = (self.bucket_size, self.max_kicks);
         for filter in self.filters.iter_mut().rev() {
-            if filter.add_hashed(hash, false).is_ok() {
+            if filter
+                .add_hashed(hash, false, bucket_size, max_kicks)
+                .is_ok()
+            {
                 return Ok(1);
             }
         }
         let newest = self.filters.last_mut().expect("at least one filter");
-        if newest.add_hashed(hash, true).is_ok() {
+        if newest
+            .add_hashed(hash, true, bucket_size, max_kicks)
+            .is_ok()
+        {
             return Ok(1);
         }
         let capacity = self.scaling_capacity(validate_size_limit)?;
-        let mut filter = Box::new(CuckooFilter::new(
-            capacity,
-            self.bucket_size,
-            self.max_kicks,
-        ));
-        filter.add_hashed(hash, true)?;
+        let mut filter = CuckooFilter::new(capacity, bucket_size);
+        filter.add_hashed(hash, true, bucket_size, max_kicks)?;
         let before = self.cuckoo_object_memory_usage();
         // Grow by exactly one slot instead of the amortized doubling of `push`,
         // so that the capacity stays equal to the length. See `compute_size`.
@@ -281,8 +290,9 @@ impl CuckooObject {
     /// to oldest.
     pub fn delete_item(&mut self, item: &[u8]) -> Result<i64, CuckooError> {
         let hash = ExternalFilter::hash_item(item);
+        let bucket_size = self.bucket_size;
         for filter in self.filters.iter_mut().rev() {
-            if filter.delete_hashed(&hash) {
+            if filter.delete_hashed(&hash, bucket_size) {
                 // RESP integers are signed. Saturation is deterministic across
                 // persistence and replication and never wraps into a negative value.
                 self.num_deleted = (self.num_deleted + 1).min(i64::MAX as u64);
@@ -295,7 +305,9 @@ impl CuckooObject {
     /// Check if an item exists in any filter
     pub fn item_exists(&self, item: &[u8]) -> bool {
         let hash = ExternalFilter::hash_item(item);
-        self.filters.iter().any(|f| f.filter.contains_hashed(&hash))
+        self.filters
+            .iter()
+            .any(|f| f.contains_hashed(&hash, self.bucket_size))
     }
 
     /// Estimate multiplicity by counting matching fingerprints across all filters
@@ -303,11 +315,20 @@ impl CuckooObject {
         let hash = ExternalFilter::hash_item(item);
         self.filters
             .iter()
-            .map(|f| f.filter.count_hashed(&hash) as i64)
+            .map(|f| f.count_hashed(&hash, self.bucket_size) as i64)
             .sum()
     }
 
-    /// Get total memory usage
+    /// Total number of buckets across subfilters.
+    pub fn num_buckets(&self) -> i64 {
+        self.filters
+            .iter()
+            .map(|f| f.bucket_count(self.bucket_size) as i64)
+            .sum()
+    }
+
+    /// Get total memory usage: the object, its subfilter vector and every
+    /// bucket buffer.
     pub fn memory_usage(&self) -> usize {
         let mut mem = self.cuckoo_object_memory_usage();
         for filter in &self.filters {
@@ -321,16 +342,18 @@ impl CuckooObject {
         CuckooObject::compute_size(self.filters.len())
     }
 
-    /// Size of the object and its pointer vector for `num_filters` subfilters.
+    /// Size of the object and its subfilter vector for `num_filters`
+    /// subfilters, without their bucket buffers.
     ///
-    /// Every path that builds or changes the pointer vector (create, scaling,
+    /// Subfilters are stored inline in the vector, so this counts every
+    /// subfilter struct; `CuckooFilter::number_of_bytes` adds its bucket
+    /// buffer. Every path that builds or changes the vector (create, scaling,
     /// COPY, RDB load, CF.LOAD and defrag) keeps its capacity equal to its
     /// length. The reported size and the memory limit therefore depend only on
-    /// the number of subfilters, and not on the history of the object, so a
-    /// primary and its replica report the same size.
+    /// the number of subfilters and their bucket sizes, and not on the history
+    /// of the object, so a primary and its replica report the same size.
     pub fn compute_size(num_filters: usize) -> usize {
-        std::mem::size_of::<CuckooObject>()
-            + (num_filters * std::mem::size_of::<Box<CuckooFilter>>())
+        std::mem::size_of::<CuckooObject>() + (num_filters * std::mem::size_of::<CuckooFilter>())
     }
 
     pub fn capacity(&self) -> i64 {
@@ -372,11 +395,11 @@ impl CuckooObject {
         self.filters.len()
     }
 
-    pub fn filters(&self) -> &Vec<Box<CuckooFilter>> {
+    pub fn filters(&self) -> &Vec<CuckooFilter> {
         &self.filters
     }
 
-    pub fn filters_mut(&mut self) -> &mut Vec<Box<CuckooFilter>> {
+    pub fn filters_mut(&mut self) -> &mut Vec<CuckooFilter> {
         &mut self.filters
     }
 
@@ -386,8 +409,7 @@ impl CuckooObject {
         validate_size_limit: bool,
     ) -> bool {
         CuckooFilter::compute_size(capacity, bucket_size)
-            .checked_add(std::mem::size_of::<CuckooObject>())
-            .and_then(|n| n.checked_add(std::mem::size_of::<Box<CuckooFilter>>()))
+            .checked_add(CuckooObject::compute_size(1))
             .is_some_and(|bytes| !validate_size_limit || Self::validate_size(bytes))
     }
 
@@ -397,10 +419,10 @@ impl CuckooObject {
         bucket_size: usize,
         validate_size_limit: bool,
     ) -> bool {
-        // Scaling adds the new subfilter and exactly one pointer slot.
+        // Scaling adds the new bucket buffer and exactly one vector slot.
         CuckooFilter::compute_size(new_capacity, bucket_size)
             .checked_add(self.memory_usage())
-            .and_then(|n| n.checked_add(std::mem::size_of::<Box<CuckooFilter>>()))
+            .and_then(|n| n.checked_add(std::mem::size_of::<CuckooFilter>()))
             .is_some_and(|bytes| !validate_size_limit || Self::validate_size(bytes))
     }
 
@@ -480,7 +502,8 @@ impl CuckooObject {
         }
         let fields @ [expansion, bucket_size, max_kicks, count, num_deleted] = header(&mut bytes)?;
         Self::validate_snapshot_header(fields)?;
-        // Inspect every subfilter before allocating bucket storage.
+        // Inspect every subfilter before allocating bucket storage. The
+        // subfilter structs are part of `compute_size`.
         let count = count as usize;
         let mut remaining = bytes;
         let mut size = Self::compute_size(count);
@@ -492,8 +515,7 @@ impl CuckooObject {
                 .get(buckets..)
                 .ok_or(CuckooError::DecodeFilterFailed)?;
             size = size
-                .checked_add(std::mem::size_of::<CuckooFilter>())
-                .and_then(|n| n.checked_add(buckets))
+                .checked_add(buckets)
                 .ok_or(CuckooError::DecodeFilterFailed)?;
         }
         if !remaining.is_empty() {
@@ -508,9 +530,9 @@ impl CuckooObject {
             let checked = CuckooFilter::validate_snapshot_header(fields, bucket_size as usize)?;
             let size = checked.bucket_bytes();
             let values = bytes.get(..size).ok_or(CuckooError::DecodeFilterFailed)?;
-            let filter = CuckooFilter::from_snapshot(checked, values.into(), max_kicks as u32)?;
+            let filter = CuckooFilter::from_snapshot(checked, values.into())?;
             bytes = &bytes[size..];
-            filters.push(Box::new(filter));
+            filters.push(filter);
         }
         if !bytes.is_empty() {
             return Err(CuckooError::DecodeFilterFailed);
@@ -562,20 +584,26 @@ impl Hasher for FixedHasher {
         self.write(&(value as u64).to_le_bytes());
     }
 }
-// The filter stores no RNG; `CuckooFilter` keeps the ChaCha8 word position.
-type ExternalFilter = ExternalCuckooFilter<FixedHasher, ()>;
+// The filter stores only buckets and length: no RNG, bucket size or eviction
+// limit. `CuckooFilter` keeps the ChaCha8 word position and `CuckooObject` the
+// bucket size and eviction limit.
+type ExternalFilter = CompactCuckooFilter<FixedHasher>;
 const RNG_SEED: u64 = 42;
 
 /// A filter stores fingerprints and RNG state, never the original item bytes.
+///
+/// 48 bytes on 64-bit targets: bucket buffer (16), length (8), RNG position
+/// (16) and requested capacity (8). The bucket size and eviction limit are
+/// the same for every subfilter of an object, so `CuckooObject` stores them
+/// once and passes them to every operation.
 pub struct CuckooFilter {
     filter: ExternalFilter,
-    capacity: i64,
-    bucket_size: usize,
     /// Word position of the eviction RNG, a ChaCha8 stream seeded with
     /// `RNG_SEED`, as the low and high halves stored in snapshots. The RNG
     /// itself is created only for insertions that evict. Two `u64` keep 8-byte
     /// alignment; a `u128` field would pad the struct by 8 bytes.
     rng_word_pos: [u64; 2],
+    capacity: i64,
 }
 
 /// Validated metadata; only the header validator can construct this value.
@@ -592,15 +620,13 @@ impl ValidatedCuckooFilterHeader {
 }
 
 impl CuckooFilter {
-    pub fn new(capacity: i64, bucket_size: usize, max_kicks: u32) -> Self {
-        let filter =
-            ExternalFilter::with_config_and_rng(capacity as usize, bucket_size, max_kicks, ())
-                .expect("validated filter configuration");
+    pub fn new(capacity: i64, bucket_size: usize) -> Self {
+        let filter = ExternalFilter::with_config(capacity as usize, bucket_size)
+            .expect("validated filter configuration");
         let result = Self {
             filter,
-            capacity,
-            bucket_size,
             rng_word_pos: [0, 0],
+            capacity,
         };
         result.cuckoo_filter_incr_metrics_on_new_create();
         result
@@ -662,26 +688,17 @@ impl CuckooFilter {
     pub fn from_snapshot(
         header: ValidatedCuckooFilterHeader,
         values: Box<[u8]>,
-        max_kicks: u32,
     ) -> Result<Self, CuckooError> {
         if header.bucket_bytes != values.len() {
             return Err(CuckooError::DecodeFilterFailed);
         }
         let [capacity, length, low, high, _] = header.fields;
-        let bucket_size = header.bucket_size;
-        let filter = ExternalFilter::from_bytes_with_rng(
-            values,
-            length as usize,
-            bucket_size,
-            max_kicks,
-            (),
-        )
-        .map_err(|_| CuckooError::DecodeFilterFailed)?;
+        let filter = ExternalFilter::from_bytes(values, length as usize, header.bucket_size)
+            .map_err(|_| CuckooError::DecodeFilterFailed)?;
         let result = Self {
             filter,
-            capacity: capacity as i64,
-            bucket_size,
             rng_word_pos: [low, high],
+            capacity: capacity as i64,
         };
         result.cuckoo_filter_incr_metrics_on_new_create();
         Ok(result)
@@ -695,12 +712,19 @@ impl CuckooFilter {
         self.filter.realloc_buckets(f);
     }
 
-    fn add_hashed(&mut self, hash: &ItemHash, allow_eviction: bool) -> Result<(), CuckooError> {
+    /// `bucket_size` and `max_kicks` must be the owning object's.
+    fn add_hashed(
+        &mut self,
+        hash: &ItemHash,
+        allow_eviction: bool,
+        bucket_size: usize,
+        max_kicks: u32,
+    ) -> Result<(), CuckooError> {
         // Occupancy is proof of fullness for every hash. A failed eviction is
         // only evidence about that attempt, so it must not suppress later ones.
         let inserted = if self.filter.len() == self.as_bytes().len() {
             false
-        } else if self.filter.try_add_no_evict_hashed(hash) {
+        } else if self.filter.try_add_no_evict_hashed(hash, bucket_size) {
             true
         } else if !allow_eviction {
             false
@@ -709,7 +733,10 @@ impl CuckooFilter {
             // on success; on failure the buckets are restored and dropping the
             // RNG leaves the stored position unchanged.
             let mut rng = self.eviction_rng();
-            let inserted = self.filter.try_add_hashed_with_rng(hash, &mut rng).is_ok();
+            let inserted = self
+                .filter
+                .try_add_hashed_with_rng(hash, bucket_size, max_kicks, &mut rng)
+                .is_ok();
             if inserted {
                 let position = rng.get_word_pos();
                 self.rng_word_pos = [position as u64, (position >> 64) as u64];
@@ -723,30 +750,38 @@ impl CuckooFilter {
         Ok(())
     }
 
-    fn delete_hashed(&mut self, hash: &ItemHash) -> bool {
-        let deleted = self.filter.delete_hashed(hash);
+    fn delete_hashed(&mut self, hash: &ItemHash, bucket_size: usize) -> bool {
+        let deleted = self.filter.delete_hashed(hash, bucket_size);
         if deleted {
             crate::metrics::CUCKOO_NUM_ITEMS_ACROSS_OBJECTS.fetch_sub(1, Ordering::Relaxed);
         }
         deleted
     }
-    pub fn number_of_bytes(&self) -> usize {
-        std::mem::size_of::<Self>() + self.filter.memory_usage()
-            - std::mem::size_of::<ExternalFilter>()
+    fn contains_hashed(&self, hash: &ItemHash, bucket_size: usize) -> bool {
+        self.filter.contains_hashed(hash, bucket_size)
     }
+    fn count_hashed(&self, hash: &ItemHash, bucket_size: usize) -> usize {
+        self.filter.count_hashed(hash, bucket_size)
+    }
+    /// Heap bytes owned by this subfilter: its bucket buffer. The struct
+    /// itself lives in the object's subfilter vector and is counted by
+    /// `CuckooObject::compute_size`.
+    pub fn number_of_bytes(&self) -> usize {
+        self.as_bytes().len()
+    }
+    /// `number_of_bytes` of a new subfilter with these parameters, or
+    /// `usize::MAX` if it cannot be allocated.
     pub fn compute_size(capacity: i64, bucket_size: usize) -> usize {
         usize::try_from(capacity)
             .ok()
             .and_then(|n| ExternalFilter::allocation_size(n, bucket_size).ok())
-            .and_then(|n| n.checked_add(std::mem::size_of::<Self>()))
             .unwrap_or(usize::MAX)
     }
     pub fn create_copy_from(from: &Self) -> Self {
         let result = Self {
             filter: from.filter.clone(),
-            capacity: from.capacity,
-            bucket_size: from.bucket_size,
             rng_word_pos: from.rng_word_pos,
+            capacity: from.capacity,
         };
         result.cuckoo_filter_incr_metrics_on_new_create();
         result
@@ -757,11 +792,8 @@ impl CuckooFilter {
     pub fn num_items(&self) -> i64 {
         self.filter.len() as i64
     }
-    pub fn bucket_size(&self) -> usize {
-        self.bucket_size
-    }
-    pub fn bucket_count(&self) -> usize {
-        self.filter.bucket_count()
+    pub fn bucket_count(&self, bucket_size: usize) -> usize {
+        self.filter.bucket_count(bucket_size)
     }
     fn cuckoo_filter_incr_metrics_on_new_create(&self) {
         use crate::metrics;
@@ -789,6 +821,7 @@ impl Drop for CuckooFilter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cuckoofilter::CuckooFilter as ExternalCuckooFilter;
     use rand_chacha::ChaCha8Rng;
 
     const DEFAULT_BUCKET_SIZE: usize = crate::configs::CUCKOO_BUCKET_SIZE_DEFAULT as usize;
@@ -811,6 +844,18 @@ mod tests {
         }
         assert!(!object.item_exists(item));
         assert_eq!(object.delete_item(item), Ok(0));
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn subfilters_are_stored_inline_in_48_bytes() {
+        // Bucket buffer (16), length (8), RNG position (16), capacity (8).
+        assert_eq!(std::mem::size_of::<CuckooFilter>(), 48);
+        assert_eq!(std::mem::size_of::<CuckooObject>(), 48);
+        // CF.RESERVE k 8: 4 buckets of 2 slots.
+        let object = CuckooObject::new_reserved(8, 2, 20, 1, false).unwrap();
+        assert_eq!(object.memory_usage(), 48 + 48 + 8);
+        assert_eq!(object.memory_usage(), CuckooObject::compute_size(1) + 8);
     }
 
     #[test]
@@ -985,10 +1030,7 @@ mod tests {
             2,
             4,
             20,
-            vec![
-                Box::new(CuckooFilter::new(64, 4, 20)),
-                Box::new(CuckooFilter::new(128, 4, 20)),
-            ],
+            vec![CuckooFilter::new(64, 4), CuckooFilter::new(128, 4)],
             0,
         );
         let old_header = object.filters[0].snapshot_header();
@@ -1003,10 +1045,10 @@ mod tests {
 
     #[test]
     fn direct_old_slot_precedes_useful_newest_eviction() {
-        let mut newest = CuckooFilter::new(64, 4, 20);
+        let mut newest = CuckooFilter::new(64, 4);
         for item in 0..1000 {
             let hash = ExternalFilter::hash_item(item.to_string().as_bytes());
-            if newest.add_hashed(&hash, true).is_err() {
+            if newest.add_hashed(&hash, true, 4, 20).is_err() {
                 break;
             }
         }
@@ -1015,15 +1057,15 @@ mod tests {
             .find(|key| {
                 let hash = ExternalFilter::hash_item(key.as_bytes());
                 let mut probe = CuckooFilter::create_copy_from(&newest);
-                probe.add_hashed(&hash, false).is_err() && probe.add_hashed(&hash, true).is_ok()
+                probe.add_hashed(&hash, false, 4, 20).is_err()
+                    && probe.add_hashed(&hash, true, 4, 20).is_ok()
             })
             .expect("a deterministic useful eviction");
-        let mut old = CuckooFilter::new(64, 4, 20);
+        let mut old = CuckooFilter::new(64, 4);
         let deleted = ExternalFilter::hash_item(b"deleted".as_slice());
-        old.add_hashed(&deleted, false).unwrap();
-        assert!(old.delete_hashed(&deleted));
-        let mut object =
-            CuckooObject::from_existing(2, 4, 20, vec![Box::new(old), Box::new(newest)], 0);
+        old.add_hashed(&deleted, false, 4, 20).unwrap();
+        assert!(old.delete_hashed(&deleted, 4));
+        let mut object = CuckooObject::from_existing(2, 4, 20, vec![old, newest], 0);
         let mut restored = CuckooObject::decode_object(&object.encode_object(), false).unwrap();
         let before_header = object.filters[1].snapshot_header();
         let before_buckets = object.filters[1].as_bytes().to_vec();
@@ -1063,17 +1105,14 @@ mod tests {
     fn capacity_ceiling_preserves_failed_insertion_state() {
         // Model the requested capacity independently of backing storage so the
         // ceiling check does not require a multi-GiB allocation in unit tests.
-        let backing =
-            ExternalFilter::from_bytes_with_rng(vec![7; 4].into_boxed_slice(), 4, 4, 20, ())
-                .unwrap();
+        let backing = ExternalFilter::from_bytes(vec![7; 4].into_boxed_slice(), 4, 4).unwrap();
         let filter = CuckooFilter {
             filter: backing,
-            capacity: (1_i64 << 31) + 1,
-            bucket_size: 4,
             rng_word_pos: [0, 0],
+            capacity: (1_i64 << 31) + 1,
         };
         filter.cuckoo_filter_incr_metrics_on_new_create();
-        let mut object = CuckooObject::from_existing(2, 4, 20, vec![Box::new(filter)], 0);
+        let mut object = CuckooObject::from_existing(2, 4, 20, vec![filter], 0);
         let before = object.encode_object();
         // Bypass the local memory limit; the arithmetic ceiling is unconditional.
         assert_eq!(
@@ -1174,7 +1213,7 @@ mod tests {
             while object.add_item(&item.to_le_bytes(), false).is_ok() {
                 item += 1;
             }
-            let slots = object.filters()[0].bucket_count() * bucket_size;
+            let slots = object.filters()[0].bucket_count(bucket_size) * bucket_size;
             let load = object.num_items() as f64 / slots as f64;
             let model = 1.0 - (254.0_f64 / 255.0).powf(2.0 * bucket_size as f64 * load);
             let queries = 200_000_u64;
@@ -1253,7 +1292,7 @@ mod tests {
         for values in [vec![100; 31], vec![100; 33], vec![7; 32]] {
             let header = CuckooFilter::validate_snapshot_header([32, 0, 0, 0, 32], 4).unwrap();
             assert!(matches!(
-                CuckooFilter::from_snapshot(header, values.into_boxed_slice(), 20),
+                CuckooFilter::from_snapshot(header, values.into_boxed_slice()),
                 Err(CuckooError::DecodeFilterFailed)
             ));
         }
@@ -1274,7 +1313,7 @@ mod tests {
         for capacities in [vec![16 * 1024 * 1024], vec![1024 * 1024; 3]] {
             let mut filters = Vec::with_capacity(1);
             for &capacity in &capacities {
-                filters.push(Box::new(CuckooFilter::new(capacity, 4, 20)));
+                filters.push(CuckooFilter::new(capacity, 4));
             }
             let object = CuckooObject::from_existing(2, 4, 20, filters, 0);
             let snapshot = object.encode_object();
@@ -1332,7 +1371,7 @@ mod tests {
             let new_capacity = object.filters.last().unwrap().capacity() * 2;
             let grown = object.memory_usage()
                 + CuckooFilter::compute_size(new_capacity, 4)
-                + std::mem::size_of::<Box<CuckooFilter>>();
+                + std::mem::size_of::<CuckooFilter>();
             configs::CUCKOO_MEMORY_LIMIT_PER_OBJECT.store(grown as i64 - 1, Ordering::Relaxed);
             let mut next = item;
             let key = loop {
@@ -1365,7 +1404,7 @@ mod tests {
         // with capacity 1, so that the vector capacity grows by doubling.
         let mut filters = Vec::with_capacity(1);
         for filter in object.filters() {
-            filters.push(Box::new(CuckooFilter::create_copy_from(filter)));
+            filters.push(CuckooFilter::create_copy_from(filter));
         }
         let rdb = CuckooObject::from_existing(
             object.expansion(),
@@ -1400,14 +1439,14 @@ mod tests {
                 continue;
             }
             let n = scaled.num_filters();
-            let buckets: usize = scaled.filters.iter().map(|f| f.number_of_bytes()).sum();
+            let buckets: usize = scaled.filters.iter().map(|f| f.as_bytes().len()).sum();
             assert_eq!(
                 scaled.memory_usage(),
                 std::mem::size_of::<CuckooObject>()
-                    + n * std::mem::size_of::<Box<CuckooFilter>>()
+                    + n * std::mem::size_of::<CuckooFilter>()
                     + buckets
             );
-            // The reported size counts the real pointer-vector allocation.
+            // The reported size counts the real subfilter-vector allocation.
             assert_eq!(scaled.filters.capacity(), n);
             for (path, other) in same_object_by_every_path(&scaled) {
                 assert_eq!(other.memory_usage(), scaled.memory_usage(), "{path}, {n}");
@@ -1463,19 +1502,18 @@ mod tests {
         let mut filters = Vec::new();
         // All older filters are actually full; only the newest has spare slots.
         for _ in 0..CUCKOO_NUM_FILTERS_PER_OBJECT_LIMIT_MAX - 1 {
-            filters.push(Box::new(
+            filters.push(
                 CuckooFilter::from_snapshot(
                     CuckooFilter::validate_snapshot_header([64, 64, 0, 0, 64], 4).unwrap(),
                     vec![7; 64].into_boxed_slice(),
-                    1,
                 )
                 .unwrap(),
-            ));
+            );
         }
-        filters.push(Box::new(CuckooFilter::new(64, 4, 1)));
+        filters.push(CuckooFilter::new(64, 4));
         let old_hash = (0..10000)
             .map(|i| ExternalFilter::hash_item(i.to_string().as_bytes()))
-            .find(|hash| filters[0].filter.contains_hashed(hash))
+            .find(|hash| filters[0].contains_hashed(hash, 4))
             .unwrap();
         let mut original = CuckooObject::from_existing(2, 4, 1, filters, 0);
         let mut failures = 0;
@@ -1483,7 +1521,7 @@ mod tests {
         for item in 0..300 {
             // Simulate a deletion from an older subfilter once growth is blocked.
             if item == 50 {
-                assert!(original.filters[0].delete_hashed(&old_hash));
+                assert!(original.filters[0].delete_hashed(&old_hash, 4));
             }
             let key = item.to_string();
             let before = original.encode_object();
@@ -1570,13 +1608,17 @@ mod tests {
         type StoredRngFilter = ExternalCuckooFilter<FixedHasher, ChaCha8Rng>;
         let mut filter =
             StoredRngFilter::with_config_and_rng(64, 4, 32, ChaCha8Rng::seed_from_u64(42)).unwrap();
-        let mut wrapper = CuckooFilter::new(64, 4, 32);
+        let mut wrapper = CuckooFilter::new(64, 4);
         let mut accepted = Vec::new();
         for item in 0..100_u64 {
             let key = item.to_le_bytes();
             let added = filter.try_add(key.as_slice()).is_ok();
             let hash = ExternalFilter::hash_item(key.as_slice());
-            assert_eq!(wrapper.add_hashed(&hash, true).is_ok(), added, "{item}");
+            assert_eq!(
+                wrapper.add_hashed(&hash, true, 4, 32).is_ok(),
+                added,
+                "{item}"
+            );
             assert_eq!(wrapper.as_bytes(), filter.as_bytes(), "{item}");
             assert_eq!(
                 wrapper.rng_word_pos(),
@@ -1610,19 +1652,19 @@ mod tests {
         .unwrap();
         let header = CuckooFilter::validate_snapshot_header(wrapper.snapshot_header(), 4).unwrap();
         let mut restored_wrapper =
-            CuckooFilter::from_snapshot(header, Box::new(EXPECTED_BUCKETS), 32).unwrap();
+            CuckooFilter::from_snapshot(header, Box::new(EXPECTED_BUCKETS)).unwrap();
         for item in accepted.iter().step_by(3) {
             assert!(filter.delete(item.to_le_bytes().as_slice()));
             assert!(restored.delete(item.to_le_bytes().as_slice()));
             let hash = ExternalFilter::hash_item(item.to_le_bytes().as_slice());
-            assert!(restored_wrapper.delete_hashed(&hash));
+            assert!(restored_wrapper.delete_hashed(&hash, 4));
         }
         let position = filter.rng().get_word_pos();
         for item in 100..150_u64 {
             let h = ExternalFilter::hash_item(item.to_le_bytes().as_slice());
             let added = filter.try_add_hashed(&h).is_ok();
             assert_eq!(added, restored.try_add_hashed(&h).is_ok());
-            assert_eq!(added, restored_wrapper.add_hashed(&h, true).is_ok());
+            assert_eq!(added, restored_wrapper.add_hashed(&h, true, 4, 32).is_ok());
             assert_eq!(filter.as_bytes(), restored.as_bytes());
             assert_eq!(filter.as_bytes(), restored_wrapper.as_bytes());
             assert_eq!(filter.len(), restored.len());
@@ -1726,8 +1768,8 @@ mod tests {
         for item in 0..32_u64 {
             let hash = ExternalFilter::hash_item(&item.to_le_bytes());
             assert_eq!(
-                primary.filters[0].delete_hashed(&hash),
-                replica.filters[0].delete_hashed(&hash)
+                primary.filters[0].delete_hashed(&hash, 4),
+                replica.filters[0].delete_hashed(&hash, 4)
             );
         }
         for item in 1000..2000_u64 {

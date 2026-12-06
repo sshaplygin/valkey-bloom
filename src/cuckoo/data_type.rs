@@ -99,15 +99,14 @@ impl ValkeyDataType for CuckooObject {
         CuckooObject::validate_snapshot_header(header).ok()?;
         let mut filters = Vec::with_capacity(count as usize);
         // Sum the object size as subfilter headers are read and check it against the
-        // local limit before the bucket storage of each subfilter is allocated.
+        // local limit before the bucket storage of each subfilter is allocated. The
+        // subfilter structs live in `filters` and are part of `compute_size`.
         let mut object_size = CuckooObject::compute_size(count as usize);
         for _ in 0..count {
             let header =
                 CuckooFilter::validate_snapshot_header(load_header(rdb)?, bucket_size as usize)
                     .ok()?;
-            object_size = object_size
-                .checked_add(std::mem::size_of::<CuckooFilter>())?
-                .checked_add(header.bucket_bytes())?;
+            object_size = object_size.checked_add(header.bucket_bytes())?;
             if !Self::validate_size(object_size) {
                 logging::log_warning(
                     "Failed to restore cuckoo object: Object larger than the allowed memory limit.",
@@ -116,8 +115,8 @@ impl ValkeyDataType for CuckooObject {
             }
             let values =
                 load_bucket_chunks(header.bucket_bytes(), || raw::load_string_buffer(rdb).ok())?;
-            let filter = CuckooFilter::from_snapshot(header, values, max_kicks as u32).ok()?;
-            filters.push(Box::new(filter));
+            let filter = CuckooFilter::from_snapshot(header, values).ok()?;
+            filters.push(filter);
         }
         let object = Self::from_existing(
             expansion as u32,

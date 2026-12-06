@@ -11,8 +11,8 @@ const TEST_NAME: &str = "wrapper::cuckoo_callback::tests::defrag_relocates_owned
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Kind {
     Object,
+    /// The subfilter vector, which stores the subfilter structs inline.
     Vector,
-    Filter,
     Buckets,
 }
 
@@ -155,7 +155,7 @@ unsafe fn relocation_case(capacity: i64, delete_items: bool, move_allocations: b
             assert_eq!(original.delete_item(item.as_bytes()).unwrap(), 1);
         }
     }
-    // Scaling keeps the pointer vector exact-length, so defrag does not have
+    // Scaling keeps the subfilter vector exact-length, so defrag does not have
     // to shrink it and the registered vector layout is its real allocation.
     let object = Box::new(original);
     assert_eq!(object.filters().capacity(), object.num_filters());
@@ -168,11 +168,6 @@ unsafe fn relocation_case(capacity: i64, delete_items: bool, move_allocations: b
     };
     for filter in object.filters() {
         mover.register(
-            (&**filter as *const CuckooFilter).cast_mut().cast(),
-            Layout::new::<CuckooFilter>(),
-            Kind::Filter,
-        );
-        mover.register(
             filter.as_bytes().as_ptr().cast_mut(),
             Layout::array::<u8>(filter.as_bytes().len()).unwrap(),
             Kind::Buckets,
@@ -180,7 +175,7 @@ unsafe fn relocation_case(capacity: i64, delete_items: bool, move_allocations: b
     }
     mover.register(
         object.filters().as_ptr().cast_mut().cast(),
-        Layout::array::<Box<CuckooFilter>>(object.num_filters()).unwrap(),
+        Layout::array::<CuckooFilter>(object.num_filters()).unwrap(),
         Kind::Vector,
     );
     let mut owned = OwnedObject(Box::into_raw(object).cast());
@@ -203,6 +198,10 @@ unsafe fn relocation_case(capacity: i64, delete_items: bool, move_allocations: b
     let duplicate_count = before.count_item(b"duplicate");
     let digest_before = digest(owned.0);
     let filters = before.num_filters();
+    let metric = |counter: &std::sync::atomic::AtomicU64| counter.load(Ordering::Relaxed);
+    let hits_before = metric(&metrics::CUCKOO_DEFRAG_HITS);
+    let misses_before = metric(&metrics::CUCKOO_DEFRAG_MISSES);
+    let bucket_attempts_before = metric(&metrics::CUCKOO_DEFRAG_BUCKET_ATTEMPTS);
     for visited in 1..=filters {
         mover.remaining_filters = 1;
         // Derive a fresh context after owner access on every iteration.
@@ -230,6 +229,24 @@ unsafe fn relocation_case(capacity: i64, delete_items: bool, move_allocations: b
         );
         assert_eq!(after.count_item(b"duplicate"), duplicate_count);
     }
+    // One complete pass tries every bucket buffer once, then the subfilter
+    // vector and the object: hits plus misses grow by the number of subfilters
+    // plus two, and bucket attempts by the number of subfilters.
+    let attempts = filters as u64 + 2;
+    let (hits, misses) = if move_allocations {
+        (attempts, 0)
+    } else {
+        (0, attempts)
+    };
+    assert_eq!(metric(&metrics::CUCKOO_DEFRAG_HITS) - hits_before, hits);
+    assert_eq!(
+        metric(&metrics::CUCKOO_DEFRAG_MISSES) - misses_before,
+        misses
+    );
+    assert_eq!(
+        metric(&metrics::CUCKOO_DEFRAG_BUCKET_ATTEMPTS) - bucket_attempts_before,
+        filters as u64
+    );
     let after = &mut *owned.0.cast::<CuckooObject>();
     assert_eq!(after.add_item(b"after-defrag", false).unwrap(), 1);
     assert!(after.item_exists(b"after-defrag"));
@@ -240,7 +257,7 @@ unsafe fn relocation_case(capacity: i64, delete_items: bool, move_allocations: b
     // including in the negative control. The Rust ASAN CI job checks this
     // ownership transfer (see docs/cuckoo.md for local reproduction).
     drop(owned);
-    for kind in [Kind::Filter, Kind::Buckets, Kind::Vector, Kind::Object] {
+    for kind in [Kind::Buckets, Kind::Vector, Kind::Object] {
         let allocations: Vec<_> = mover
             .allocations
             .iter()
@@ -327,7 +344,7 @@ fn defrag_relocates_owned_allocations() {
                 "negative control unexpectedly passed"
             );
             assert!(
-                report.contains("allocation was not moved: Filter"),
+                report.contains("allocation was not moved: Buckets"),
                 "{report}"
             );
         }

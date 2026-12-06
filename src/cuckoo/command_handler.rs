@@ -517,9 +517,7 @@ pub fn cuckoo_filter_reserve(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyRe
 type InfoField = (&'static str, fn(&CuckooObject) -> i64);
 pub(crate) const INFO_FIELDS: [InfoField; 8] = [
     ("Size", |c| c.memory_usage() as i64),
-    ("Number of buckets", |c| {
-        c.filters().iter().map(|f| f.bucket_count() as i64).sum()
-    }),
+    ("Number of buckets", CuckooObject::num_buckets),
     ("Number of items inserted", CuckooObject::num_items),
     ("Number of items deleted", CuckooObject::num_deleted),
     ("Number of filters", |c| c.num_filters() as i64),
