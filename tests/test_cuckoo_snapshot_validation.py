@@ -108,8 +108,9 @@ class TestCuckooSnapshotValidation(CuckooTestCase):
         metrics = client.info('modules')
         original_limit = client.config_get('bf.cuckoo-memory-usage-limit')['bf.cuckoo-memory-usage-limit']
         try:
-            # The limit covers object metadata, the subfilter pointer vector and
-            # every subfilter, the same as for CF.RESERVE, CF.INSERT and CF.LOAD.
+            # The limit covers object metadata, the inline subfilter vector and
+            # every bucket buffer, the same as for CF.RESERVE, CF.INSERT and
+            # CF.LOAD.
             for limit in [1024, size - 1]:
                 client.config_set('bf.cuckoo-memory-usage-limit', limit)
                 with pytest.raises(ResponseError, match='Bad data format'):

@@ -13,9 +13,6 @@ import os
 from valkey import ResponseError
 from cuckoo_test_utils import CuckooTestCase
 
-# size_of::<Box<CuckooFilter>>() on the 64-bit targets the module supports.
-POINTER_SIZE = 8
-
 
 def _cf_info_size(client, key):
     info = client.execute_command("CF.INFO", key)
@@ -32,18 +29,15 @@ def _slots(capacity, bucket_size):
     return (1 << (requested_buckets - 1).bit_length()) * bucket_size
 
 
-def _vec_capacity(num_filters):
-    # The module keeps the subfilter pointer vector exact-length on every path
-    # (scaling, RDB load, CF.LOAD, COPY, defrag), so its capacity is the count.
-    return num_filters
-
-
 def _struct_sizes(client):
     """Measure size_of::<CuckooObject>() and size_of::<CuckooFilter>().
 
-    A one-slot filter has Size = object + pointer + filter + 1. Scaling it once
-    gives object + 2 pointers + 2 filters + 2. With the pointer size known, the
-    two measurements separate the object and filter sizes.
+    Subfilters are stored inline in the object's Vec<CuckooFilter>, which the
+    module keeps exact-length on every path (scaling, RDB load, CF.LOAD, COPY,
+    RESTORE, defrag), so Size = object + n * filter + bucket bytes. A one-slot
+    filter has Size = object + filter + 1. Scaling it once with expansion 1
+    gives object + 2 filters + 2, so the difference minus the new slot is the
+    filter size.
     """
     client.execute_command('CF.RESERVE', 'calibrate', 1, 'BUCKETSIZE', 1, 'EXPANSION', 1)
     one = _cf_info_size(client, 'calibrate')
@@ -52,8 +46,8 @@ def _struct_sizes(client):
     assert client.execute_command('CF.INFO', 'calibrate', 'Number of filters') == 2
     two = _cf_info_size(client, 'calibrate')
     client.delete('calibrate')
-    filter_size = two - one - (_vec_capacity(2) - _vec_capacity(1)) * POINTER_SIZE - 1
-    object_size = one - 1 - POINTER_SIZE - filter_size
+    filter_size = two - one - 1
+    object_size = one - 1 - filter_size
     assert object_size > 0 and filter_size > 0
     return object_size, filter_size
 
@@ -62,8 +56,7 @@ def _expected_size(sizes, capacity, bucket_size, expansion, num_filters):
     """CuckooObject::memory_usage for num_filters filters grown by expansion."""
     object_size, filter_size = sizes
     slots = sum(_slots(capacity * expansion ** i, bucket_size) for i in range(num_filters))
-    return (object_size + _vec_capacity(num_filters) * POINTER_SIZE
-            + num_filters * filter_size + slots)
+    return object_size + num_filters * filter_size + slots
 
 
 class TestCuckooMemoryScaling(CuckooTestCase):

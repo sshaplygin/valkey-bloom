@@ -85,7 +85,8 @@ with 20,000 items that were never inserted:
 
 With expansion 1, insertion fails at the 1,024-subfilter limit after 1,047,614 items.
 With expansion 2 the next subfilter exceeds the default 128 MiB object limit
-after 47,792,404 items (16 subfilters, 21.1%). With the default bucket size 2
+after 98,244,335 items (17 subfilters, 22.3%); the object then uses
+134,217,568 bytes, 160 bytes below the limit. With the default bucket size 2
 and `MAXITERATIONS 20`, a subfilter scales at about 65% of its slots, so the
 900-item row already has two subfilters. To keep one subfilter, reserve about
 1.6 times the expected item count, or raise `MAXITERATIONS` or `BUCKETSIZE`.
